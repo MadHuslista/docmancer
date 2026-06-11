@@ -21,6 +21,35 @@ def _fastembed_cache_dir() -> str | None:
     return str(Path.home() / ".docmancer" / "models")
 
 
+def _fastembed_cuda_requested() -> bool:
+    """Return True when FastEmbed should request ONNX Runtime CUDA execution."""
+    return os.environ.get("DOCMANCER_FASTEMBED_CUDA", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _preload_onnxruntime_cuda_libraries() -> None:
+    """Preload CUDA/cuDNN libraries installed through onnxruntime-gpu extras.
+
+    This is needed when CUDA/cuDNN are installed as Python packages, e.g.:
+
+        pip install "onnxruntime-gpu[cuda,cudnn]"
+
+    Without this preload, ONNX Runtime may fail with errors like:
+        libcudnn.so.9: cannot open shared object file
+    """
+    try:
+        import onnxruntime as ort  # type: ignore
+
+        if hasattr(ort, "preload_dlls"):
+            ort.preload_dlls(directory="")
+    except Exception as exc:
+        logger.warning("Failed to preload ONNX Runtime CUDA/cuDNN libraries: %s", exc)
+
+
 class FastEmbedProvider(EmbeddingsProvider):
     """Local dense embeddings via FastEmbed.
 
@@ -59,19 +88,26 @@ class FastEmbedProvider(EmbeddingsProvider):
                     "fastembed is required for the FastEmbed provider; "
                     "reinstall docmancer; this dependency ships in core."
                 ) from exc
+
             cache_dir = _fastembed_cache_dir()
             if cache_dir and not Path(cache_dir).exists() and not os.environ.get("HF_TOKEN"):
                 logger.warning(
                     "FastEmbed first run may download dense and sparse models from Hugging Face. "
                     "HF_TOKEN is not set; set a read token if downloads are slow or throttled."
                 )
+
             dense_kwargs: dict[str, Any] = {
                 "model_name": self.model_name,
                 "cache_dir": cache_dir,
             }
-            if os.environ.get("DOCMANCER_FASTEMBED_CUDA") == "1":
-                dense_kwargs["providers"] = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-                logger.info(
+
+            if _fastembed_cuda_requested():
+                _preload_onnxruntime_cuda_libraries()
+                dense_kwargs["providers"] = [
+                    "CUDAExecutionProvider",
+                    "CPUExecutionProvider",
+                ]
+                logger.warning(
                     "FastEmbed CUDA execution requested via DOCMANCER_FASTEMBED_CUDA=1; "
                     "using providers=%s",
                     dense_kwargs["providers"],
@@ -79,6 +115,7 @@ class FastEmbedProvider(EmbeddingsProvider):
 
             self._dense = TextEmbedding(**dense_kwargs)
             self._resolve_dimension(self._dense)
+
         return self._dense
 
     def _resolve_dimension(self, dense: Any) -> None:
@@ -109,8 +146,27 @@ class FastEmbedProvider(EmbeddingsProvider):
                 raise ImportError(
                     "fastembed[sparse] / SparseTextEmbedding is required for sparse embeddings"
                 ) from exc
+
             model = self._config.sparse_model or "prithivida/Splade_PP_en_v1"
-            self._sparse = SparseTextEmbedding(model_name=model, cache_dir=_fastembed_cache_dir())
+            sparse_kwargs: dict[str, Any] = {
+                "model_name": model,
+                "cache_dir": _fastembed_cache_dir(),
+            }
+
+            if _fastembed_cuda_requested():
+                _preload_onnxruntime_cuda_libraries()
+                sparse_kwargs["providers"] = [
+                    "CUDAExecutionProvider",
+                    "CPUExecutionProvider",
+                ]
+                logger.warning(
+                    "FastEmbed sparse CUDA execution requested via DOCMANCER_FASTEMBED_CUDA=1; "
+                    "using providers=%s",
+                    sparse_kwargs["providers"],
+                )
+
+            self._sparse = SparseTextEmbedding(**sparse_kwargs)
+
         return self._sparse
 
     def embed(self, texts: list[str]) -> list[list[float]]:
