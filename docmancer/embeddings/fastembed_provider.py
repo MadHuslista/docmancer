@@ -65,7 +65,19 @@ class FastEmbedProvider(EmbeddingsProvider):
                     "FastEmbed first run may download dense and sparse models from Hugging Face. "
                     "HF_TOKEN is not set; set a read token if downloads are slow or throttled."
                 )
-            self._dense = TextEmbedding(model_name=self.model_name, cache_dir=cache_dir)
+            dense_kwargs: dict[str, Any] = {
+                "model_name": self.model_name,
+                "cache_dir": cache_dir,
+            }
+            if os.environ.get("DOCMANCER_FASTEMBED_CUDA") == "1":
+                dense_kwargs["providers"] = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                logger.info(
+                    "FastEmbed CUDA execution requested via DOCMANCER_FASTEMBED_CUDA=1; "
+                    "using providers=%s",
+                    dense_kwargs["providers"],
+                )
+
+            self._dense = TextEmbedding(**dense_kwargs)
             self._resolve_dimension(self._dense)
         return self._dense
 
