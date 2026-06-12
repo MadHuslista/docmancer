@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+import time
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
@@ -65,6 +67,83 @@ def _payload_for_section(section: dict, *, docset_root: str | None = None) -> di
         "token_estimate": section.get("token_estimate", 0),
         "docset_root": docset_root or "",
     }
+
+
+
+def _vector_count_wait_seconds() -> float:
+    """Return how long to wait for vector-store count visibility.
+
+    Qdrant bulk upserts may be accepted before every point is immediately
+    visible to exact-count requests. Keep this configurable so local,
+    remote, and GPU-backed stores can tune verification strictness without
+    changing code.
+    """
+    raw = os.environ.get("DOCMANCER_VECTOR_COUNT_WAIT_SEC", "300")
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        logger.warning(
+            "Invalid DOCMANCER_VECTOR_COUNT_WAIT_SEC=%r; using 300 seconds",
+            raw,
+        )
+        return 300.0
+
+
+def _count_vectors(vector_store: VectorStore, collection: str) -> int:
+    try:
+        return int(vector_store.count(collection))
+    except Exception as exc:
+        logger.debug("Failed to count vector collection %r: %s", collection, exc)
+        return 0
+
+
+def _wait_for_vector_count(
+    vector_store: VectorStore,
+    collection: str,
+    expected_total: int,
+    *,
+    initial_count: int | None = None,
+) -> int:
+    """Wait briefly for vector-store writes to become visible to count().
+
+    This prevents false-negative ingest failures when a bulk/async upsert has
+    been accepted by Qdrant but exact point counts lag behind the upsert call.
+    """
+    if expected_total <= 0:
+        return 0
+
+    count = _count_vectors(vector_store, collection) if initial_count is None else int(initial_count)
+    if count >= expected_total:
+        return count
+
+    wait_sec = _vector_count_wait_seconds()
+    if wait_sec <= 0:
+        return count
+
+    deadline = time.monotonic() + wait_sec
+    sleep_s = 0.5
+    logger.info(
+        "waiting for vector store %r count to reach %d; current=%d timeout=%.1fs",
+        collection,
+        expected_total,
+        count,
+        wait_sec,
+    )
+
+    while count < expected_total and time.monotonic() < deadline:
+        time.sleep(sleep_s)
+        count = _count_vectors(vector_store, collection)
+        sleep_s = min(sleep_s * 1.5, 5.0)
+
+    if count >= expected_total:
+        logger.info(
+            "vector store %r count reached %d/%d",
+            collection,
+            count,
+            expected_total,
+        )
+
+    return count
 
 
 def sync_vector_store(
@@ -175,11 +254,8 @@ def sync_vector_store(
         pending.append(sec)
 
     if not pending:
-        try:
-            count_after = int(vector_store.count(collection))
-        except Exception:
-            count_after = 0
         expected_total = len(current_ids)
+        count_after = _wait_for_vector_count(vector_store, collection, expected_total)
         if expected_total > 0 and count_after < expected_total:
             raise RuntimeError(
                 f"vector index {collection!r} is incomplete: expected {expected_total} "
@@ -248,10 +324,12 @@ def sync_vector_store(
     # We compare counts and refuse to record bookkeeping for points that
     # never made it. Without this check, ingest reports upserted=N while
     # the collection stays effectively empty.
-    try:
-        count_after = int(vector_store.count(collection))
-    except Exception:
-        count_after = count_before
+    count_after = _wait_for_vector_count(
+        vector_store,
+        collection,
+        len(current_ids),
+        initial_count=_count_vectors(vector_store, collection),
+    )
     expected_total = len(current_ids)
     if expected_total > 0 and count_after < max(1, expected_total):
         raise RuntimeError(

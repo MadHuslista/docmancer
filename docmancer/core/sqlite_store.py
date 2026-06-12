@@ -240,6 +240,7 @@ class SQLiteStore:
         docs = list(documents)
         with self._connect() as conn:
             if recreate:
+                conn.execute("DELETE FROM embedding_upserts")
                 conn.execute("DELETE FROM sections_fts")
                 conn.execute("DELETE FROM sections")
                 conn.execute("DELETE FROM sources")
@@ -269,6 +270,7 @@ class SQLiteStore:
         conn = self._connect()
         try:
             if recreate:
+                conn.execute("DELETE FROM embedding_upserts")
                 conn.execute("DELETE FROM sections_fts")
                 conn.execute("DELETE FROM sections")
                 conn.execute("DELETE FROM sources")
@@ -1059,6 +1061,7 @@ class SQLiteStore:
     def delete_all(self) -> bool:
         stats = self.collection_stats()
         with self._connect() as conn:
+            conn.execute("DELETE FROM embedding_upserts")
             conn.execute("DELETE FROM sections_fts")
             conn.execute("DELETE FROM sections")
             conn.execute("DELETE FROM sources")
