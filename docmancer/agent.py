@@ -127,6 +127,28 @@ class DocmancerAgent:
         slug = Path(self.config.index.db_path).stem or "docmancer"
         return f"docmancer_{slug}"
 
+    def _vector_runtime_config(self) -> DocmancerConfig:
+        """Return an in-memory config with runtime-level defaults applied.
+
+        This preserves existing YAML and environment behavior while allowing a
+        single high-level ``runtime.gpu.enabled`` switch to opt into CUDA
+        embeddings when the embeddings block did not explicitly choose.
+        """
+        config = self.config
+        runtime_gpu = bool(getattr(getattr(config.runtime, "gpu", None), "enabled", False))
+        emb_options = dict(getattr(config.embeddings, "options", {}) or {})
+        if runtime_gpu and "cuda" not in emb_options:
+            emb_options["cuda"] = True
+        if runtime_gpu and "preload_onnxruntime_cuda" not in emb_options:
+            emb_options["preload_onnxruntime_cuda"] = True
+        if emb_options != (getattr(config.embeddings, "options", {}) or {}):
+            return config.model_copy(
+                update={
+                    "embeddings": config.embeddings.model_copy(update={"options": emb_options})
+                }
+            )
+        return config
+
     def _sync_vectors_if_enabled(self) -> None:
         """Embed any new chunks and upsert into the configured vector store.
 

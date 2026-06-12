@@ -21,14 +21,50 @@ def _fastembed_cache_dir() -> str | None:
     return str(Path.home() / ".docmancer" / "models")
 
 
-def _fastembed_cuda_requested() -> bool:
-    """Return True when FastEmbed should request ONNX Runtime CUDA execution."""
-    return os.environ.get("DOCMANCER_FASTEMBED_CUDA", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _config_options(config: "EmbeddingsConfig") -> dict[str, Any]:
+    options = getattr(config, "options", {}) or {}
+    return dict(options) if isinstance(options, dict) else {}
+
+
+def _fastembed_cuda_requested(config: "EmbeddingsConfig") -> bool:
+    """Return True when FastEmbed should request ONNX Runtime CUDA execution.
+
+    Config is authoritative when ``embeddings.options.cuda`` is present. The
+    legacy ``DOCMANCER_FASTEMBED_CUDA`` environment variable remains supported
+    for backward-compatible shell workflows.
+    """
+    options = _config_options(config)
+    if "cuda" in options:
+        return _truthy(options.get("cuda"))
+    return _truthy(os.environ.get("DOCMANCER_FASTEMBED_CUDA"))
+
+
+def _fastembed_cuda_providers(config: "EmbeddingsConfig") -> list[str]:
+    options = _config_options(config)
+    providers = options.get("cuda_providers") or [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    if isinstance(providers, str):
+        return [item.strip() for item in providers.split(",") if item.strip()]
+    if isinstance(providers, (list, tuple)):
+        return [str(item) for item in providers if str(item).strip()]
+    return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+
+def _should_preload_onnxruntime_cuda(config: "EmbeddingsConfig") -> bool:
+    options = _config_options(config)
+    if "preload_onnxruntime_cuda" in options:
+        return _truthy(options.get("preload_onnxruntime_cuda"))
+    return True
 
 
 def _preload_onnxruntime_cuda_libraries() -> None:
@@ -101,15 +137,12 @@ class FastEmbedProvider(EmbeddingsProvider):
                 "cache_dir": cache_dir,
             }
 
-            if _fastembed_cuda_requested():
-                _preload_onnxruntime_cuda_libraries()
-                dense_kwargs["providers"] = [
-                    "CUDAExecutionProvider",
-                    "CPUExecutionProvider",
-                ]
+            if _fastembed_cuda_requested(self._config):
+                if _should_preload_onnxruntime_cuda(self._config):
+                    _preload_onnxruntime_cuda_libraries()
+                dense_kwargs["providers"] = _fastembed_cuda_providers(self._config)
                 logger.warning(
-                    "FastEmbed CUDA execution requested via DOCMANCER_FASTEMBED_CUDA=1; "
-                    "using providers=%s",
+                    "FastEmbed CUDA execution requested via config/env; using providers=%s",
                     dense_kwargs["providers"],
                 )
 
@@ -153,15 +186,12 @@ class FastEmbedProvider(EmbeddingsProvider):
                 "cache_dir": _fastembed_cache_dir(),
             }
 
-            if _fastembed_cuda_requested():
-                _preload_onnxruntime_cuda_libraries()
-                sparse_kwargs["providers"] = [
-                    "CUDAExecutionProvider",
-                    "CPUExecutionProvider",
-                ]
+            if _fastembed_cuda_requested(self._config):
+                if _should_preload_onnxruntime_cuda(self._config):
+                    _preload_onnxruntime_cuda_libraries()
+                sparse_kwargs["providers"] = _fastembed_cuda_providers(self._config)
                 logger.warning(
-                    "FastEmbed sparse CUDA execution requested via DOCMANCER_FASTEMBED_CUDA=1; "
-                    "using providers=%s",
+                    "FastEmbed sparse CUDA execution requested via config/env; using providers=%s",
                     sparse_kwargs["providers"],
                 )
 
