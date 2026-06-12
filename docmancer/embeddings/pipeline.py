@@ -70,20 +70,24 @@ def _payload_for_section(section: dict, *, docset_root: str | None = None) -> di
 
 
 
-def _vector_count_wait_seconds() -> float:
+def _vector_count_wait_seconds(config: "DocmancerConfig" | None = None) -> float:
     """Return how long to wait for vector-store count visibility.
 
-    Qdrant bulk upserts may be accepted before every point is immediately
-    visible to exact-count requests. Keep this configurable so local,
-    remote, and GPU-backed stores can tune verification strictness without
-    changing code.
+    Priority: ``vector_store.options.count_wait_sec``, legacy
+    ``DOCMANCER_VECTOR_COUNT_WAIT_SEC``, then a conservative 300 seconds.
     """
-    raw = os.environ.get("DOCMANCER_VECTOR_COUNT_WAIT_SEC", "300")
+    raw: object = None
+    if config is not None:
+        options = getattr(getattr(config, "vector_store", None), "options", {}) or {}
+        if isinstance(options, dict) and "count_wait_sec" in options:
+            raw = options.get("count_wait_sec")
+    if raw is None:
+        raw = os.environ.get("DOCMANCER_VECTOR_COUNT_WAIT_SEC", "300")
     try:
         return max(0.0, float(raw))
-    except ValueError:
+    except (TypeError, ValueError):
         logger.warning(
-            "Invalid DOCMANCER_VECTOR_COUNT_WAIT_SEC=%r; using 300 seconds",
+            "Invalid vector count wait setting %r; using 300 seconds",
             raw,
         )
         return 300.0
@@ -103,6 +107,7 @@ def _wait_for_vector_count(
     expected_total: int,
     *,
     initial_count: int | None = None,
+    config: "DocmancerConfig" | None = None,
 ) -> int:
     """Wait briefly for vector-store writes to become visible to count().
 
@@ -116,7 +121,7 @@ def _wait_for_vector_count(
     if count >= expected_total:
         return count
 
-    wait_sec = _vector_count_wait_seconds()
+    wait_sec = _vector_count_wait_seconds(config)
     if wait_sec <= 0:
         return count
 
@@ -255,7 +260,9 @@ def sync_vector_store(
 
     if not pending:
         expected_total = len(current_ids)
-        count_after = _wait_for_vector_count(vector_store, collection, expected_total)
+        count_after = _wait_for_vector_count(
+            vector_store, collection, expected_total, config=config
+        )
         if expected_total > 0 and count_after < expected_total:
             raise RuntimeError(
                 f"vector index {collection!r} is incomplete: expected {expected_total} "
@@ -329,6 +336,7 @@ def sync_vector_store(
         collection,
         len(current_ids),
         initial_count=_count_vectors(vector_store, collection),
+        config=config,
     )
     expected_total = len(current_ids)
     if expected_total > 0 and count_after < max(1, expected_total):

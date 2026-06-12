@@ -175,16 +175,22 @@ class DocmancerAgent:
         try:
             from docmancer.embeddings import get_embeddings_provider
             from docmancer.embeddings.pipeline import sync_vector_store
-            from docmancer.runtime.qdrant_manager import QdrantManager, ensure_running
+            from docmancer.runtime.qdrant_docker import (
+                ManagedDockerError,
+                ensure_managed_qdrant_docker,
+            )
+            from docmancer.runtime.qdrant_manager import ensure_running
             from docmancer.stores.base import get_vector_store
         except ImportError as exc:
             logger.info("vector indexing disabled: %s", exc)
             return
 
+        runtime_config = self._vector_runtime_config()
+
         # Graceful fallback: cloud embedding providers need an API key. When
         # the configured provider has no key in env, log once and skip the
         # vector path so FTS5 ingest still succeeds.
-        emb_provider = (self.config.embeddings.provider or "").lower()
+        emb_provider = (runtime_config.embeddings.provider or "").lower()
         _provider_keys = {
             "openai": "OPENAI_API_KEY",
             "voyage": "VOYAGE_API_KEY",
@@ -201,29 +207,42 @@ class DocmancerAgent:
             )
             return
 
-        vs_config = self.config.vector_store
+        vs_config = runtime_config.vector_store
         if vs_config.provider == "qdrant" and not vs_config.url:
-            resolution = ensure_running()
-            if resolution.fallback or not resolution.url:
+            try:
+                docker_runtime = ensure_managed_qdrant_docker(runtime_config)
+            except ManagedDockerError as exc:
+                raise RuntimeError(str(exc)) from exc
+            if docker_runtime is not None:
                 logger.info(
-                    "managed qdrant unavailable (%s); falling back to sqlite-vec",
-                    resolution.reason,
+                    "managed qdrant docker ready at %s (container=%s reason=%s)",
+                    docker_runtime.url,
+                    docker_runtime.container_name,
+                    docker_runtime.reason,
                 )
-                vs_config = vs_config.model_copy(update={"provider": "sqlite-vec"})
+                vs_config = vs_config.model_copy(update={"url": docker_runtime.url})
             else:
-                vs_config = vs_config.model_copy(update={"url": resolution.url})
+                resolution = ensure_running()
+                if resolution.fallback or not resolution.url:
+                    logger.info(
+                        "managed qdrant unavailable (%s); falling back to sqlite-vec",
+                        resolution.reason,
+                    )
+                    vs_config = vs_config.model_copy(update={"provider": "sqlite-vec"})
+                else:
+                    vs_config = vs_config.model_copy(update={"url": resolution.url})
 
         try:
-            vector_store = get_vector_store(vs_config, embeddings_dim=self.config.embeddings.dimensions)
+            vector_store = get_vector_store(vs_config, embeddings_dim=runtime_config.embeddings.dimensions)
         except ImportError as exc:
             logger.info("vector indexing disabled (missing extra): %s", exc)
             return
 
-        provider = get_embeddings_provider(self.config.embeddings)
-        include_sparse = self.config.retrieval.default_mode in {"sparse", "hybrid"}
+        provider = get_embeddings_provider(runtime_config.embeddings)
+        include_sparse = runtime_config.retrieval.default_mode in {"sparse", "hybrid"}
         result = sync_vector_store(
             store=self.store,
-            config=self.config,
+            config=runtime_config,
             provider=provider,
             vector_store=vector_store,
             collection=self._vector_collection_name(),
