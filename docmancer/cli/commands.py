@@ -980,26 +980,93 @@ def doctor_cmd(config_path: str | None):
             _emit_status_line(f"{label}: missing ({hint})", state="warn", indent=4)
 
     click.echo()
-    click.echo(_style("  Vector retrieval", fg="white", bold=True))
+    click.echo(_style("  Runtime and vector retrieval", fg="white", bold=True))
+
+    runtime_gpu = bool(getattr(getattr(config.runtime, "gpu", None), "enabled", False))
+    emb_options = dict(getattr(config.embeddings, "options", {}) or {})
+    emb_cuda_effective = bool(
+        emb_options.get("cuda", runtime_gpu)
+        or os.environ.get("DOCMANCER_FASTEMBED_CUDA", "").strip().lower() in {"1", "true", "yes", "on"}
+    )
+    _emit_status_line(f"runtime.gpu.enabled: {runtime_gpu}", indent=4)
+    _emit_status_line(f"FastEmbed CUDA effective: {emb_cuda_effective}", indent=4)
+
     qdrant_status = None
-    try:
-        from docmancer.runtime.qdrant_manager import QdrantManager  # noqa: F401
-        qdrant_status = QdrantManager().status()
-        if qdrant_status["alive"] and qdrant_status["owned"]:
-            _emit_status_line(
-                f"qdrant: running (pid {qdrant_status['pid']}, port {qdrant_status['port']}, version {qdrant_status['version']})",
-                indent=4,
-            )
-        elif qdrant_status["alive"]:
-            _emit_status_line("qdrant: running but not docmancer-owned", state="warn", indent=4)
-        else:
-            _emit_status_line(
-                "qdrant: not running (start with: docmancer qdrant up)",
-                state="warn",
-                indent=4,
-            )
-    except ImportError:
-        _emit_status_line("qdrant: skipping (reinstall docmancer; qdrant-client ships in core)", state="warn", indent=4)
+    external_qdrant_url = os.environ.get("DOCMANCER_QDRANT_URL") or config.vector_store.url
+    if config.vector_store.provider != "qdrant":
+        _emit_status_line(f"qdrant: skipped (vector_store.provider={config.vector_store.provider})", indent=4)
+    elif external_qdrant_url:
+        # Explicit URLs are externally managed. We probe health but do not try
+        # to start/stop them from doctor.
+        try:
+            import urllib.request
+
+            healthy = False
+            for _path in ("/healthz", "/readyz", "/"):
+                try:
+                    with urllib.request.urlopen(f"{external_qdrant_url}{_path}", timeout=2) as _resp:
+                        healthy = 200 <= int(_resp.status) < 300
+                    if healthy:
+                        break
+                except Exception:
+                    pass
+        except Exception:
+            healthy = False
+        state = "ok" if healthy else "warn"
+        _emit_status_line(
+            f"qdrant: external url={external_qdrant_url} healthy={healthy}",
+            state=state,
+            indent=4,
+        )
+        qdrant_status = {"mode": "external", "healthy": healthy, "url": external_qdrant_url}
+    else:
+        try:
+            from docmancer.runtime.qdrant_docker import docker_runtime_status, managed_docker_enabled
+
+            if managed_docker_enabled(config):
+                docker_status = docker_runtime_status(config)
+                qdrant_status = {
+                    "mode": "managed-docker",
+                    "healthy": docker_status.get("healthy"),
+                    "url": docker_status.get("url"),
+                }
+                _emit_status_line(
+                    f"qdrant: managed Docker enabled container={docker_status.get('container')} "
+                    f"running={docker_status.get('running')} owned={docker_status.get('owned')} "
+                    f"healthy={docker_status.get('healthy')} url={docker_status.get('url')}",
+                    state="ok" if docker_status.get("healthy") else "warn",
+                    indent=4,
+                )
+                if docker_status.get("exists") and not docker_status.get("owned"):
+                    _emit_status_line(
+                        "managed Docker container exists but is not Docmancer-owned; set allow_existing_unmanaged=true or recreate it with docmancer runtime start",
+                        state="warn",
+                        indent=4,
+                    )
+                elif not docker_status.get("healthy"):
+                    _emit_status_line("start runtime with: docmancer runtime start", state="warn", indent=4)
+            else:
+                from docmancer.runtime.qdrant_manager import QdrantManager
+
+                legacy_status = QdrantManager().status()
+                qdrant_status = legacy_status
+                if legacy_status["alive"] and legacy_status["owned"]:
+                    _emit_status_line(
+                        f"qdrant: managed binary running (pid {legacy_status['pid']}, port {legacy_status['port']}, version {legacy_status['version']})",
+                        indent=4,
+                    )
+                elif legacy_status["alive"]:
+                    _emit_status_line("qdrant: running but not Docmancer-owned", state="warn", indent=4)
+                else:
+                    _emit_status_line(
+                        "qdrant: not running (start with: docmancer qdrant up)",
+                        state="warn",
+                        indent=4,
+                    )
+        except ImportError:
+            _emit_status_line("qdrant: skipping (reinstall docmancer; qdrant-client ships in core)", state="warn", indent=4)
+        except Exception as exc:
+            _emit_status_line(f"qdrant runtime check failed: {exc}", state="error", indent=4)
 
     try:
         import fastembed  # type: ignore  # noqa: F401
@@ -1011,6 +1078,9 @@ def doctor_cmd(config_path: str | None):
     except ImportError:
         _emit_status_line("embeddings: fastembed missing (reinstall docmancer; fastembed ships in core)", state="warn", indent=4)
     if config.embeddings.provider == "fastembed":
+        providers = emb_options.get("cuda_providers") or ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        if emb_cuda_effective:
+            _emit_status_line(f"FastEmbed providers requested: {providers}", indent=4)
         if os.environ.get("HF_TOKEN"):
             _emit_status_line("HF_TOKEN: set", indent=4)
         else:
@@ -1035,16 +1105,17 @@ def doctor_cmd(config_path: str | None):
                 collection = agent._vector_collection_name()
                 try:
                     points = store.count(collection)
-                    _emit_status_line(f"collection: {collection} ({points} vector point(s))", indent=4)
-                    if sections_total and points == 0:
+                    _emit_status_line(f"collection: {collection} ({points} content vector point(s))", indent=4)
+                    expected_points = int(sections_total or 0)
+                    if expected_points and points == 0:
                         _emit_status_line(
                             "collection has no indexed vectors; re-run ingest or rebuild with --recreate",
                             state="error",
                             indent=4,
                         )
-                    if sections_total and abs(points - sections_total) > 0:
+                    if expected_points and points != expected_points:
                         _emit_status_line(
-                            f"drift: sections={sections_total} vs vector_points={points}",
+                            f"drift: sections={expected_points} vs content_vector_points={points}",
                             state="warn",
                             indent=4,
                         )
@@ -1076,8 +1147,8 @@ def doctor_cmd(config_path: str | None):
                             state="warn",
                             indent=4,
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _emit_status_line(f"collection check failed: {exc}", state="warn", indent=4)
     except Exception:
         pass
 
