@@ -1,7 +1,7 @@
 index:
   provider: sqlite
-  db_path: .docmancer/docmancer.db
-  extracted_dir: .docmancer/extracted
+  db_path: /home/levi/.docmancer/docmancer.db
+  extracted_dir: /home/levi/.docmancer/extracted
 query:
   default_budget: 2400
   default_limit: 8
@@ -10,3 +10,63 @@ web_fetch:
   workers: 8
   default_page_cap: 500
   browser_fallback: false
+loaders:
+  default_chunk_size: 800
+  default_chunk_overlap: 100
+  formats: {}
+vector_store:
+  provider: qdrant
+  url: null
+  api_key_env: null
+  collection: docmancer_md_dense_fast_gpu
+  options:
+    on_disk: false
+    hnsw_m: 8
+    hnsw_ef_construct: 64
+    count_wait_sec: 300
+    managed_docker:
+      enabled: true
+      gpu: true
+      name: qdrant-gpu
+      image: qdrant/qdrant:gpu-nvidia-latest
+      http_port: 6333
+      grpc_port: 6334
+      storage_path: /home/levi/.docmancer/qdrant-gpu/storage
+      startup_timeout_sec: 45
+      env:
+        QDRANT__GPU__INDEXING: '1'
+        QDRANT__TELEMETRY_DISABLED: 'true'
+      allow_existing_unmanaged: false
+embeddings:
+  provider: fastembed
+  model: BAAI/bge-base-en-v1.5
+  dimensions: 768
+  sparse_model: null
+  cache: /home/levi/.docmancer/embeddings-cache
+  batch_size: 64
+  options:
+    cuda: true
+    preload_onnxruntime_cuda: true
+    cuda_providers:
+    - CUDAExecutionProvider
+    - CPUExecutionProvider
+retrieval:
+  default_mode: dense
+  fusion:
+    method: rrf
+    rrf_k: 60
+    weights: {}
+  hierarchical:
+    enabled: false
+    auto: false
+    auto_min_documents: 10
+    documents_limit: 5
+    candidate_pool: 200
+    sections_per_document: 10
+  routers: []
+  expand: null
+  budget: null
+  limit: null
+runtime:
+  gpu:
+    enabled: true

@@ -33,6 +33,24 @@ class WebFetchConfig(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="DOCMANCER_WEB_FETCH_", extra="ignore")
 
 
+
+
+class RuntimeGpuConfig(BaseModel):
+    """High-level opt-in gate for local GPU acceleration.
+
+    When enabled, Docmancer may request CUDA providers for embeddings and
+    may start GPU-enabled managed runtimes, but only for subsystems whose
+    own config also opts into managed behavior. The default is CPU-safe and
+    has no Docker side effects.
+    """
+
+    enabled: bool = False
+
+
+class RuntimeConfig(BaseModel):
+    gpu: RuntimeGpuConfig = Field(default_factory=RuntimeGpuConfig)
+
+
 class LoaderFormatConfig(BaseModel):
     chunk_size: int | None = Field(default=None, ge=100)
     chunk_overlap: int | None = Field(default=None, ge=0)
@@ -72,6 +90,7 @@ class EmbeddingsConfig(BaseSettings):
     sparse_model: str | None = None
     cache: str = Field(default_factory=lambda: str(Path.home() / ".docmancer" / "embeddings-cache"))
     batch_size: int = 64
+    options: dict = Field(default_factory=dict)
     model_config = SettingsConfigDict(env_prefix="DOCMANCER_EMBEDDINGS_", extra="ignore")
 
 
@@ -130,6 +149,7 @@ _NEW_VECTOR_STORE_FIELDS = {"provider", "url", "collection", "api_key_env", "opt
 
 
 class DocmancerConfig(BaseModel):
+    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     index: IndexConfig = Field(default_factory=IndexConfig)
     query: QueryConfig = Field(default_factory=QueryConfig)
     web_fetch: WebFetchConfig = Field(default_factory=WebFetchConfig)
