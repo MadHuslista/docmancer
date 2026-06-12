@@ -1399,8 +1399,10 @@ def clear_cmd(assume_yes: bool, dry_run: bool, keep_config: bool, keep_models: b
     if not assume_yes:
         click.confirm("\nRemove all of this?", abort=True)
 
-    # Stop the managed Qdrant before deleting its storage so the binary
-    # is not still writing into ~/.docmancer/qdrant as we remove it.
+    # Stop Docmancer-managed Qdrant before deleting storage so no managed
+    # process keeps writing into ~/.docmancer. Both managers are conservative:
+    # the binary manager checks its runtime token; the Docker manager checks
+    # Docmancer labels and never deletes the container or volume.
     try:
         from docmancer.runtime.qdrant_manager import QdrantManager
 
@@ -1409,6 +1411,17 @@ def clear_cmd(assume_yes: bool, dry_run: bool, keep_config: bool, keep_models: b
             click.echo("Stopped managed qdrant.")
     except Exception as exc:  # noqa: BLE001
         click.echo(f"Warning: could not stop managed qdrant: {exc}", err=True)
+
+    try:
+        from docmancer.runtime.qdrant_docker import stop_managed_qdrant_docker
+
+        config_file = _get_user_config_path()
+        if config_file.exists():
+            config = _get_config_class().from_yaml(config_file)
+            if stop_managed_qdrant_docker(config):
+                click.echo("Stopped managed qdrant Docker container.")
+    except Exception as exc:  # noqa: BLE001
+        click.echo(f"Warning: could not stop managed qdrant Docker container: {exc}", err=True)
 
     removed = 0
     failed: list[tuple[Path, str]] = []
