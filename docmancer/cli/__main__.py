@@ -24,6 +24,7 @@ from docmancer.cli.mcp_commands import (
     uninstall_pack_cmd,
 )
 from docmancer.cli.qdrant_commands import qdrant_group
+from docmancer.cli.runtime_commands import runtime_group
 
 
 def _show_version(ctx: click.Context, param: click.Parameter, value: bool) -> None:
@@ -82,6 +83,7 @@ cli.add_command(mcp_group, "mcp")
 cli.add_command(install_pack_cmd, "install-pack")
 cli.add_command(uninstall_pack_cmd, "uninstall")
 cli.add_command(qdrant_group, "qdrant")
+cli.add_command(runtime_group, "runtime")
 
 
 if __name__ == "__main__":
