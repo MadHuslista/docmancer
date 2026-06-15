@@ -162,11 +162,33 @@ def _run_dispatch_query(
 
     vs_config = config.vector_store
     if vs_config.provider == "qdrant" and not vs_config.url:
-        resolution = ensure_running()
-        if resolution.fallback or not resolution.url:
-            vs_config = vs_config.model_copy(update={"provider": "sqlite-vec"})
+        from docmancer.runtime.qdrant_docker import (
+            ManagedDockerError,
+            ensure_managed_qdrant_docker,
+            managed_docker_enabled,
+        )
+        if managed_docker_enabled(config):
+            try:
+                docker_rt = ensure_managed_qdrant_docker(config)
+                if docker_rt:
+                    vs_config = vs_config.model_copy(update={"url": docker_rt.url})
+                else:
+                    resolution = ensure_running()
+                    if resolution.fallback or not resolution.url:
+                        vs_config = vs_config.model_copy(update={"provider": "sqlite-vec"})
+                    else:
+                        vs_config = vs_config.model_copy(update={"url": resolution.url})
+            except ManagedDockerError as exc:
+                failures = {"vector": f"ManagedDockerError: {exc}"}
+                if allow_degraded:
+                    return agent.query(query, limit=limit, budget=budget, expand=expand), {}, failures
+                raise HybridRetrievalError(failures) from exc
         else:
-            vs_config = vs_config.model_copy(update={"url": resolution.url})
+            resolution = ensure_running()
+            if resolution.fallback or not resolution.url:
+                vs_config = vs_config.model_copy(update={"provider": "sqlite-vec"})
+            else:
+                vs_config = vs_config.model_copy(update={"url": resolution.url})
 
     try:
         vector_store = get_vector_store(vs_config, embeddings_dim=config.embeddings.dimensions)
