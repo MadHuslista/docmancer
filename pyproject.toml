@@ -41,12 +41,12 @@ embeddings-voyage = ["voyageai>=0.2.0"]
 embeddings-openai = ["openai>=1.0.0"]
 embeddings-cohere = ["cohere>=5.0.0"]
 # Optional local GPU acceleration for FastEmbed (CUDA via ONNX Runtime).
-# Install with: pip install "docmancer[gpu]". Floors below are tightened to
-# exact resolved versions after the first successful install on a CUDA host.
+# Install with: pip install "docmancer[gpu]". Pinned to versions verified on a
+# CUDA 12 host (RTX 3070, driver 580.x); bump deliberately after re-validating.
 gpu = [
-    "fastembed-gpu>=0.4.0",
-    "onnxruntime-gpu[cuda,cudnn]>=1.18",
-    "nvidia-cudnn-cu12>=9",
+    "fastembed-gpu==0.8.0",
+    "onnxruntime-gpu[cuda,cudnn]==1.26.0",
+    "nvidia-cudnn-cu12==9.23.2.1",
 ]
 
 [project.scripts]
