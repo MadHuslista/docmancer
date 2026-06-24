@@ -155,40 +155,26 @@ def _run_dispatch_query(
     try:
         from docmancer.embeddings import get_embeddings_provider
         from docmancer.retrieval.dispatch import HybridRetrievalError, RetrievalDispatcher
-        from docmancer.runtime.qdrant_manager import ensure_running
+        from docmancer.runtime.backends import resolve_vector_runtime
+        from docmancer.runtime.qdrant_docker import ManagedDockerError
         from docmancer.stores.base import get_vector_store
     except ImportError:
         return agent.query(query, limit=limit, budget=budget, expand=expand), {}, {}
 
     vs_config = config.vector_store
     if vs_config.provider == "qdrant" and not vs_config.url:
-        from docmancer.runtime.qdrant_docker import (
-            ManagedDockerError,
-            ensure_managed_qdrant_docker,
-            managed_docker_enabled,
-        )
-        if managed_docker_enabled(config):
-            try:
-                docker_rt = ensure_managed_qdrant_docker(config)
-                if docker_rt:
-                    vs_config = vs_config.model_copy(update={"url": docker_rt.url})
-                else:
-                    resolution = ensure_running()
-                    if resolution.fallback or not resolution.url:
-                        vs_config = vs_config.model_copy(update={"provider": "sqlite-vec"})
-                    else:
-                        vs_config = vs_config.model_copy(update={"url": resolution.url})
-            except ManagedDockerError as exc:
-                failures = {"vector": f"ManagedDockerError: {exc}"}
-                if allow_degraded:
-                    return agent.query(query, limit=limit, budget=budget, expand=expand), {}, failures
-                raise HybridRetrievalError(failures) from exc
-        else:
-            resolution = ensure_running()
-            if resolution.fallback or not resolution.url:
-                vs_config = vs_config.model_copy(update={"provider": "sqlite-vec"})
-            else:
-                vs_config = vs_config.model_copy(update={"url": resolution.url})
+        # Single resolver owns the external -> docker -> binary -> sqlite-vec ladder.
+        try:
+            runtime = resolve_vector_runtime(config, ensure=True)
+        except ManagedDockerError as exc:
+            failures = {"vector": f"ManagedDockerError: {exc}"}
+            if allow_degraded:
+                return agent.query(query, limit=limit, budget=budget, expand=expand), {}, failures
+            raise HybridRetrievalError(failures) from exc
+        if runtime.provider_override:
+            vs_config = vs_config.model_copy(update={"provider": runtime.provider_override})
+        elif runtime.url:
+            vs_config = vs_config.model_copy(update={"url": runtime.url})
 
     try:
         vector_store = get_vector_store(vs_config, embeddings_dim=config.embeddings.dimensions)
@@ -756,7 +742,7 @@ def _drop_vector_collection(config, agent) -> None:
     """
     try:
         from docmancer.core import index_meta
-        from docmancer.runtime.qdrant_manager import ensure_running
+        from docmancer.runtime.backends import resolve_vector_runtime
         from docmancer.stores.base import get_vector_store
     except ImportError:
         return
@@ -764,11 +750,15 @@ def _drop_vector_collection(config, agent) -> None:
     collection = agent._vector_collection_name()
     vs_config = config.vector_store
     if vs_config.provider == "qdrant" and not vs_config.url:
-        resolution = ensure_running()
-        if not resolution.url:
+        try:
+            runtime = resolve_vector_runtime(config, ensure=True)
+        except Exception:
             index_meta.drop(collection)
             return
-        vs_config = vs_config.model_copy(update={"url": resolution.url})
+        if not runtime.url:
+            index_meta.drop(collection)
+            return
+        vs_config = vs_config.model_copy(update={"url": runtime.url})
 
     try:
         store = get_vector_store(vs_config, embeddings_dim=config.embeddings.dimensions)
@@ -1004,48 +994,39 @@ def doctor_cmd(config_path: str | None):
     click.echo()
     click.echo(_style("  Runtime and vector retrieval", fg="white", bold=True))
 
+    from docmancer.core.config import embeddings_options
+    from docmancer.runtime._util import url_healthy
+    from docmancer.runtime.backends import external_qdrant_url
+
     runtime_gpu = bool(getattr(getattr(config.runtime, "gpu", None), "enabled", False))
-    emb_options = dict(getattr(config.embeddings, "options", {}) or {})
+    emb_opts = embeddings_options(config)
     emb_cuda_effective = bool(
-        emb_options.get("cuda", runtime_gpu)
+        (emb_opts.cuda if emb_opts.cuda is not None else runtime_gpu)
         or os.environ.get("DOCMANCER_FASTEMBED_CUDA", "").strip().lower() in {"1", "true", "yes", "on"}
     )
     _emit_status_line(f"runtime.gpu.enabled: {runtime_gpu}", indent=4)
     _emit_status_line(f"FastEmbed CUDA effective: {emb_cuda_effective}", indent=4)
 
     qdrant_status = None
-    external_qdrant_url = os.environ.get("DOCMANCER_QDRANT_URL") or config.vector_store.url
+    ext_url = external_qdrant_url(config)
     if config.vector_store.provider != "qdrant":
         _emit_status_line(f"qdrant: skipped (vector_store.provider={config.vector_store.provider})", indent=4)
-    elif external_qdrant_url:
+    elif ext_url:
         # Explicit URLs are externally managed. We probe health but do not try
         # to start/stop them from doctor.
-        try:
-            import urllib.request
-
-            healthy = False
-            for _path in ("/healthz", "/readyz", "/"):
-                try:
-                    with urllib.request.urlopen(f"{external_qdrant_url}{_path}", timeout=2) as _resp:
-                        healthy = 200 <= int(_resp.status) < 300
-                    if healthy:
-                        break
-                except Exception:
-                    pass
-        except Exception:
-            healthy = False
-        state = "ok" if healthy else "warn"
+        healthy = url_healthy(ext_url)
         _emit_status_line(
-            f"qdrant: external url={external_qdrant_url} healthy={healthy}",
-            state=state,
+            f"qdrant: external url={ext_url} healthy={healthy}",
+            state="ok" if healthy else "warn",
             indent=4,
         )
-        qdrant_status = {"mode": "external", "healthy": healthy, "url": external_qdrant_url}
+        qdrant_status = {"mode": "external", "healthy": healthy, "url": ext_url}
     else:
         try:
-            from docmancer.runtime.qdrant_docker import docker_runtime_status, managed_docker_enabled
+            from docmancer.runtime.qdrant_docker import docker_runtime_status, managed_docker_status
 
-            if managed_docker_enabled(config):
+            md_active, md_reason = managed_docker_status(config)
+            if md_active:
                 docker_status = docker_runtime_status(config)
                 qdrant_status = {
                     "mode": "managed-docker",
@@ -1068,6 +1049,11 @@ def doctor_cmd(config_path: str | None):
                 elif not docker_status.get("healthy"):
                     _emit_status_line("start runtime with: docmancer runtime start", state="warn", indent=4)
             else:
+                # Surface the G5 reason when managed Docker is configured but inactive.
+                vs_opts = config.vector_store.options
+                if isinstance(vs_opts, dict) and vs_opts.get("managed_docker"):
+                    _emit_status_line(f"qdrant: managed Docker inactive ({md_reason})", state="warn", indent=4)
+
                 from docmancer.runtime.qdrant_manager import QdrantManager
 
                 legacy_status = QdrantManager().status()
@@ -1100,7 +1086,7 @@ def doctor_cmd(config_path: str | None):
     except ImportError:
         _emit_status_line("embeddings: fastembed missing (reinstall docmancer; fastembed ships in core)", state="warn", indent=4)
     if config.embeddings.provider == "fastembed":
-        providers = emb_options.get("cuda_providers") or ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        providers = emb_opts.cuda_providers or ["CUDAExecutionProvider", "CPUExecutionProvider"]
         if emb_cuda_effective:
             _emit_status_line(f"FastEmbed providers requested: {providers}", indent=4)
         if os.environ.get("HF_TOKEN"):
@@ -1506,12 +1492,12 @@ def clear_cmd(assume_yes: bool, dry_run: bool, keep_config: bool, keep_models: b
         click.echo(f"Warning: could not stop managed qdrant: {exc}", err=True)
 
     try:
-        from docmancer.runtime.qdrant_docker import stop_managed_qdrant_docker
+        from docmancer.runtime.backends import DockerBackend
 
         config_file = _get_user_config_path()
         if config_file.exists():
             config = _get_config_class().from_yaml(config_file)
-            if stop_managed_qdrant_docker(config):
+            if DockerBackend(config).stop():
                 click.echo("Stopped managed qdrant Docker container.")
     except Exception as exc:  # noqa: BLE001
         click.echo(f"Warning: could not stop managed qdrant Docker container: {exc}", err=True)

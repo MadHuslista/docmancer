@@ -175,11 +175,8 @@ class DocmancerAgent:
         try:
             from docmancer.embeddings import get_embeddings_provider
             from docmancer.embeddings.pipeline import sync_vector_store
-            from docmancer.runtime.qdrant_docker import (
-                ManagedDockerError,
-                ensure_managed_qdrant_docker,
-            )
-            from docmancer.runtime.qdrant_manager import ensure_running
+            from docmancer.runtime.backends import resolve_vector_runtime
+            from docmancer.runtime.qdrant_docker import ManagedDockerError
             from docmancer.stores.base import get_vector_store
         except ImportError as exc:
             logger.info("vector indexing disabled: %s", exc)
@@ -209,28 +206,26 @@ class DocmancerAgent:
 
         vs_config = runtime_config.vector_store
         if vs_config.provider == "qdrant" and not vs_config.url:
+            # Single resolver owns the external -> docker -> binary -> sqlite-vec ladder.
             try:
-                docker_runtime = ensure_managed_qdrant_docker(runtime_config)
+                runtime = resolve_vector_runtime(runtime_config, ensure=True)
             except ManagedDockerError as exc:
                 raise RuntimeError(str(exc)) from exc
-            if docker_runtime is not None:
+            if runtime.provider_override:
                 logger.info(
-                    "managed qdrant docker ready at %s (container=%s reason=%s)",
-                    docker_runtime.url,
-                    docker_runtime.container_name,
-                    docker_runtime.reason,
+                    "managed qdrant unavailable (%s); falling back to %s",
+                    runtime.reason,
+                    runtime.provider_override,
                 )
-                vs_config = vs_config.model_copy(update={"url": docker_runtime.url})
-            else:
-                resolution = ensure_running()
-                if resolution.fallback or not resolution.url:
-                    logger.info(
-                        "managed qdrant unavailable (%s); falling back to sqlite-vec",
-                        resolution.reason,
-                    )
-                    vs_config = vs_config.model_copy(update={"provider": "sqlite-vec"})
-                else:
-                    vs_config = vs_config.model_copy(update={"url": resolution.url})
+                vs_config = vs_config.model_copy(update={"provider": runtime.provider_override})
+            elif runtime.url:
+                logger.info(
+                    "vector runtime ready: mode=%s url=%s reason=%s",
+                    runtime.mode,
+                    runtime.url,
+                    runtime.reason,
+                )
+                vs_config = vs_config.model_copy(update={"url": runtime.url})
 
         try:
             vector_store = get_vector_store(vs_config, embeddings_dim=runtime_config.embeddings.dimensions)
