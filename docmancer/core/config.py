@@ -4,7 +4,7 @@ import warnings
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -49,6 +49,56 @@ class RuntimeGpuConfig(BaseModel):
 
 class RuntimeConfig(BaseModel):
     gpu: RuntimeGpuConfig = Field(default_factory=RuntimeGpuConfig)
+
+
+class ManagedDockerConfig(BaseModel):
+    """Typed schema for ``vector_store.options.managed_docker``.
+
+    ``extra="forbid"`` turns config typos (e.g. ``htttp_port``) into a loud
+    validation error instead of a silently-ignored key.
+
+    G5 coupling rule (enforced in ``runtime.qdrant_docker.managed_docker_status``):
+    a GPU-backed managed container (``gpu=True``) is only *active* when the
+    high-level ``runtime.gpu.enabled`` switch is also true. Set ``gpu=False`` to
+    run a CPU container without the GPU gate.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    gpu: bool = True
+    name: str = "qdrant-gpu"
+    image: str | None = None
+    http_port: int = 6333
+    grpc_port: int = 6334
+    storage_path: str | None = None
+    startup_timeout_sec: float = 45.0
+    env: dict[str, str] = Field(default_factory=dict)
+    allow_existing_unmanaged: bool = False
+    runtime: str = "nvidia"
+    gpus: str = "all"
+
+
+class EmbeddingsOptions(BaseModel):
+    """Typed schema for ``embeddings.options`` (FastEmbed CUDA controls).
+
+    Fields default to ``None`` meaning "not set" so the provider can fall back
+    to the legacy ``DOCMANCER_FASTEMBED_CUDA`` env var when ``cuda`` is absent.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    cuda: bool | None = None
+    preload_onnxruntime_cuda: bool | None = None
+    cuda_providers: list[str] | None = None
+
+    @field_validator("cuda_providers", mode="before")
+    @classmethod
+    def _split_providers(cls, value: object) -> object:
+        # Accept a comma-separated string for shell/env ergonomics.
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
 
 
 class LoaderFormatConfig(BaseModel):
@@ -278,3 +328,55 @@ class DocmancerConfig(BaseModel):
     @classmethod
     def from_env(cls) -> DocmancerConfig:
         return cls()
+
+
+# --------------------------------------------------------------------------- #
+# Typed accessors — the single parse point for free-form option dicts.
+# Callers use these instead of ad-hoc getattr/.get/_truthy parsing (G4).
+# --------------------------------------------------------------------------- #
+
+
+def managed_docker_config(config: "DocmancerConfig | object") -> ManagedDockerConfig:
+    """Parse ``vector_store.options.managed_docker`` into a typed model."""
+    options = getattr(getattr(config, "vector_store", None), "options", {}) or {}
+    raw = options.get("managed_docker") if isinstance(options, dict) else None
+    if isinstance(raw, ManagedDockerConfig):
+        return raw
+    if isinstance(raw, dict):
+        return ManagedDockerConfig(**raw)
+    return ManagedDockerConfig()
+
+
+def embeddings_options(config: "DocmancerConfig | object") -> EmbeddingsOptions:
+    """Parse ``embeddings.options`` into a typed model."""
+    options = getattr(getattr(config, "embeddings", None), "options", {}) or {}
+    if isinstance(options, EmbeddingsOptions):
+        return options
+    if isinstance(options, dict):
+        return EmbeddingsOptions(**options)
+    return EmbeddingsOptions()
+
+
+def count_wait_seconds(config: "DocmancerConfig | object | None" = None, *, default: float = 10.0) -> float:
+    """Resolve the vector-count visibility wait.
+
+    Priority: ``vector_store.options.count_wait_sec`` → legacy
+    ``DOCMANCER_VECTOR_COUNT_WAIT_SEC`` env → ``default`` (10s). The Qdrant
+    store now acks writes with ``wait=true``, so this poll is a short safety
+    net only (D2 primary, D1 fallback).
+    """
+    import os
+
+    raw: object = None
+    if config is not None:
+        options = getattr(getattr(config, "vector_store", None), "options", {}) or {}
+        if isinstance(options, dict) and "count_wait_sec" in options:
+            raw = options.get("count_wait_sec")
+    if raw is None:
+        raw = os.environ.get("DOCMANCER_VECTOR_COUNT_WAIT_SEC")
+    if raw is None:
+        return default
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return default
