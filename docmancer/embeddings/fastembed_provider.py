@@ -6,10 +6,12 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from docmancer.runtime._util import coerce_bool
+
 from .base import EmbeddingsCache, EmbeddingsProvider, SparseEmbeddings
 
 if TYPE_CHECKING:
-    from docmancer.core.config import EmbeddingsConfig
+    from docmancer.core.config import EmbeddingsConfig, EmbeddingsOptions
 
 logger = logging.getLogger(__name__)
 
@@ -21,50 +23,52 @@ def _fastembed_cache_dir() -> str | None:
     return str(Path.home() / ".docmancer" / "models")
 
 
-def _truthy(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return False
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+_DEFAULT_CUDA_PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 
-def _config_options(config: "EmbeddingsConfig") -> dict[str, Any]:
-    options = getattr(config, "options", {}) or {}
-    return dict(options) if isinstance(options, dict) else {}
+def _options(config: "EmbeddingsConfig") -> "EmbeddingsOptions":
+    """Parse ``embeddings.options`` into the typed model (single parse point)."""
+    from docmancer.core.config import EmbeddingsOptions
+
+    raw = getattr(config, "options", {}) or {}
+    if isinstance(raw, EmbeddingsOptions):
+        return raw
+    return EmbeddingsOptions(**raw) if isinstance(raw, dict) else EmbeddingsOptions()
 
 
 def _fastembed_cuda_requested(config: "EmbeddingsConfig") -> bool:
     """Return True when FastEmbed should request ONNX Runtime CUDA execution.
 
-    Config is authoritative when ``embeddings.options.cuda`` is present. The
-    legacy ``DOCMANCER_FASTEMBED_CUDA`` environment variable remains supported
-    for backward-compatible shell workflows.
+    Config is authoritative when ``embeddings.options.cuda`` is set. The legacy
+    ``DOCMANCER_FASTEMBED_CUDA`` environment variable remains supported for
+    backward-compatible shell workflows when ``cuda`` is unset.
     """
-    options = _config_options(config)
-    if "cuda" in options:
-        return _truthy(options.get("cuda"))
-    return _truthy(os.environ.get("DOCMANCER_FASTEMBED_CUDA"))
+    cuda = _options(config).cuda
+    if cuda is not None:
+        return bool(cuda)
+    return coerce_bool(os.environ.get("DOCMANCER_FASTEMBED_CUDA"))
 
 
 def _fastembed_cuda_providers(config: "EmbeddingsConfig") -> list[str]:
-    options = _config_options(config)
-    providers = options.get("cuda_providers") or [
-        "CUDAExecutionProvider",
-        "CPUExecutionProvider",
-    ]
-    if isinstance(providers, str):
-        return [item.strip() for item in providers.split(",") if item.strip()]
-    if isinstance(providers, (list, tuple)):
-        return [str(item) for item in providers if str(item).strip()]
-    return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    providers = _options(config).cuda_providers
+    return list(providers) if providers else list(_DEFAULT_CUDA_PROVIDERS)
 
 
 def _should_preload_onnxruntime_cuda(config: "EmbeddingsConfig") -> bool:
-    options = _config_options(config)
-    if "preload_onnxruntime_cuda" in options:
-        return _truthy(options.get("preload_onnxruntime_cuda"))
-    return True
+    preload = _options(config).preload_onnxruntime_cuda
+    return True if preload is None else bool(preload)
+
+
+def _cuda_execution_available() -> bool:
+    """True only when onnxruntime is importable and exposes CUDAExecutionProvider."""
+    try:
+        import onnxruntime as ort  # type: ignore
+    except Exception:
+        return False
+    try:
+        return "CUDAExecutionProvider" in ort.get_available_providers()
+    except Exception:
+        return False
 
 
 def _preload_onnxruntime_cuda_libraries() -> None:
@@ -115,6 +119,39 @@ class FastEmbedProvider(EmbeddingsProvider):
     def sparse_model_name(self) -> str:
         return self._config.sparse_model or "prithivida/Splade_PP_en_v1"
 
+    def _build_with_cuda_fallback(self, factory: Any, base_kwargs: dict[str, Any], *, label: str) -> Any:
+        """Construct a FastEmbed model, requesting CUDA only when usable.
+
+        When CUDA is requested but onnxruntime-gpu/CUDAExecutionProvider is not
+        available (e.g. the ``[gpu]`` extra is not installed, or no GPU), warn
+        once and build on CPU instead of crashing. If a CUDA construction still
+        fails at runtime, retry once on CPU.
+        """
+        if not _fastembed_cuda_requested(self._config):
+            return factory(**base_kwargs)
+
+        if not _cuda_execution_available():
+            logger.warning(
+                "FastEmbed CUDA requested for %s embeddings but no CUDAExecutionProvider is "
+                "available (install onnxruntime-gpu via `pip install docmancer[gpu]` and ensure a "
+                "working GPU). Falling back to CPU.",
+                label,
+            )
+            return factory(**base_kwargs)
+
+        if _should_preload_onnxruntime_cuda(self._config):
+            _preload_onnxruntime_cuda_libraries()
+        providers = _fastembed_cuda_providers(self._config)
+        try:
+            model = factory(**base_kwargs, providers=providers)
+            logger.warning("FastEmbed %s embeddings using CUDA providers=%s", label, providers)
+            return model
+        except Exception as exc:
+            logger.warning(
+                "FastEmbed %s CUDA initialization failed (%s); retrying on CPU.", label, exc
+            )
+            return factory(**base_kwargs)
+
     def _ensure_dense(self) -> Any:
         if self._dense is None:
             try:
@@ -136,17 +173,7 @@ class FastEmbedProvider(EmbeddingsProvider):
                 "model_name": self.model_name,
                 "cache_dir": cache_dir,
             }
-
-            if _fastembed_cuda_requested(self._config):
-                if _should_preload_onnxruntime_cuda(self._config):
-                    _preload_onnxruntime_cuda_libraries()
-                dense_kwargs["providers"] = _fastembed_cuda_providers(self._config)
-                logger.warning(
-                    "FastEmbed CUDA execution requested via config/env; using providers=%s",
-                    dense_kwargs["providers"],
-                )
-
-            self._dense = TextEmbedding(**dense_kwargs)
+            self._dense = self._build_with_cuda_fallback(TextEmbedding, dense_kwargs, label="dense")
             self._resolve_dimension(self._dense)
 
         return self._dense
@@ -185,17 +212,9 @@ class FastEmbedProvider(EmbeddingsProvider):
                 "model_name": model,
                 "cache_dir": _fastembed_cache_dir(),
             }
-
-            if _fastembed_cuda_requested(self._config):
-                if _should_preload_onnxruntime_cuda(self._config):
-                    _preload_onnxruntime_cuda_libraries()
-                sparse_kwargs["providers"] = _fastembed_cuda_providers(self._config)
-                logger.warning(
-                    "FastEmbed sparse CUDA execution requested via config/env; using providers=%s",
-                    sparse_kwargs["providers"],
-                )
-
-            self._sparse = SparseTextEmbedding(**sparse_kwargs)
+            self._sparse = self._build_with_cuda_fallback(
+                SparseTextEmbedding, sparse_kwargs, label="sparse"
+            )
 
         return self._sparse
 
