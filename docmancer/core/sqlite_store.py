@@ -240,7 +240,11 @@ class SQLiteStore:
         docs = list(documents)
         with self._connect() as conn:
             if recreate:
-                conn.execute("DELETE FROM embedding_upserts")
+                # NOTE: embedding_upserts is intentionally NOT wiped here. The
+                # vector prune in sync_vector_store keys off it to detect points
+                # whose SQLite section was dropped/re-keyed by this recreate and
+                # delete them (it removes the stale rows itself). Wiping it would
+                # orphan those vectors. Full resets go through delete_all().
                 conn.execute("DELETE FROM sections_fts")
                 conn.execute("DELETE FROM sections")
                 conn.execute("DELETE FROM sources")
@@ -270,7 +274,8 @@ class SQLiteStore:
         conn = self._connect()
         try:
             if recreate:
-                conn.execute("DELETE FROM embedding_upserts")
+                # See add_documents: embedding_upserts is preserved so the vector
+                # prune can reconcile points orphaned by this recreate.
                 conn.execute("DELETE FROM sections_fts")
                 conn.execute("DELETE FROM sections")
                 conn.execute("DELETE FROM sources")
