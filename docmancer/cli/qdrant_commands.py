@@ -1,21 +1,18 @@
 """``docmancer qdrant`` CLI group for Qdrant runtime control.
 
-The command is config-aware:
+The command is config-aware and delegates to the unified runtime seam
+(:mod:`docmancer.runtime.backends`):
 
-* when ``vector_store.options.managed_docker.enabled`` is effective, it
-  delegates to the managed Docker runtime;
-* when ``vector_store.url`` or ``DOCMANCER_QDRANT_URL`` is set, it reports the
+* when ``vector_store.url`` / ``DOCMANCER_QDRANT_URL`` is set, it reports the
   external runtime and refuses lifecycle mutations;
+* when managed Docker is effective, it delegates to the Docker backend;
 * otherwise it preserves the legacy docmancer-owned local binary manager.
 """
 from __future__ import annotations
 
 import json
-import os
-import subprocess
 import sys
 import textwrap
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -34,49 +31,15 @@ def _load_runtime_config(config_path: str | None):
     return _load_config(_effective_config(config_path))
 
 
-def _managed_options(config: Any) -> dict[str, Any]:
-    options = getattr(getattr(config, "vector_store", None), "options", {}) or {}
-    if not isinstance(options, dict):
-        return {}
-    managed = options.get("managed_docker") or {}
-    return dict(managed) if isinstance(managed, dict) else {}
-
-
-def _external_qdrant_url(config: Any) -> str | None:
-    return os.environ.get("DOCMANCER_QDRANT_URL") or getattr(getattr(config, "vector_store", None), "url", None)
-
-
-def _docker_runtime_effective(config: Any) -> bool:
-    if _external_qdrant_url(config):
-        return False
-    if getattr(getattr(config, "vector_store", None), "provider", None) != "qdrant":
-        return False
-    try:
-        from docmancer.runtime.qdrant_docker import managed_docker_enabled
-
-        return bool(managed_docker_enabled(config))
-    except Exception:
-        return False
-
-
-def _url_healthy(url: str, timeout_s: float = 2.0) -> bool:
-    for path in ("/healthz", "/readyz", "/"):
-        try:
-            with urllib.request.urlopen(f"{url}{path}", timeout=timeout_s) as resp:
-                if 200 <= int(resp.status) < 300:
-                    return True
-        except Exception:
-            pass
-    return False
-
-
 def _print_docker_compose_snippet(config: Any | None = None) -> None:
-    managed = _managed_options(config) if config is not None else {}
-    gpu = bool(str(managed.get("gpu", True)).lower() not in {"0", "false", "no", "off"})
-    image = managed.get("image") or ("qdrant/qdrant:gpu-nvidia-latest" if gpu else "qdrant/qdrant:latest")
-    http_port = int(managed.get("http_port") or 6333)
-    grpc_port = int(managed.get("grpc_port") or 6334)
-    storage = managed.get("storage_path") or "./qdrant_storage"
+    from docmancer.core.config import managed_docker_config
+
+    md = managed_docker_config(config) if config is not None else managed_docker_config(None)
+    gpu = md.gpu
+    image = md.image or ("qdrant/qdrant:gpu-nvidia-latest" if gpu else "qdrant/qdrant:latest")
+    http_port = md.http_port
+    grpc_port = md.grpc_port
+    storage = md.storage_path or "./qdrant_storage"
     gpu_block = "\n    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: all\n              capabilities: [gpu]" if gpu else ""
     gpu_env = "\n      QDRANT__GPU__INDEXING: \"1\"" if gpu else ""
     click.echo(
@@ -109,23 +72,25 @@ def qdrant_group() -> None:
 @click.option("--docker", is_flag=True, help="Print a docker-compose snippet instead of starting a runtime.")
 def qdrant_up_cmd(config_path: str | None, port: int | None, docker: bool) -> None:
     """Start the configured Qdrant runtime."""
+    from docmancer.runtime.backends import DockerBackend, external_qdrant_url, select_backend
+    from docmancer.runtime._util import url_healthy
+
     config = _load_runtime_config(config_path)
     if docker:
         _print_docker_compose_snippet(config)
         return
 
-    external_url = _external_qdrant_url(config)
+    external_url = external_qdrant_url(config)
     if external_url:
-        state = "healthy" if _url_healthy(external_url) else "not healthy"
+        state = "healthy" if url_healthy(external_url) else "not healthy"
         click.echo(
             f"Qdrant is configured as external at {external_url}; lifecycle is not managed here ({state})."
         )
         return
 
-    if _docker_runtime_effective(config):
-        from docmancer.runtime.qdrant_docker import ensure_managed_qdrant_docker
-
-        runtime = ensure_managed_qdrant_docker(config)
+    backend = select_backend(config)
+    if isinstance(backend, DockerBackend):
+        runtime = backend.ensure_running()
         if runtime is None:
             click.echo("No managed Docker runtime is enabled by config.")
             return
@@ -135,6 +100,7 @@ def qdrant_up_cmd(config_path: str | None, port: int | None, docker: bool) -> No
         )
         return
 
+    # Legacy binary: start directly so --port is honored.
     mgr = _manager()
     res = mgr.start(port=port)
     if res.fallback or not res.url:
@@ -151,28 +117,26 @@ def qdrant_down_cmd(config_path: str | None) -> None:
     External Qdrant URLs are never stopped. Docker mode only stops containers
     carrying Docmancer ownership labels and preserves the container and volume.
     """
+    from docmancer.runtime.backends import DockerBackend, external_qdrant_url, select_backend
+
     config = _load_runtime_config(config_path)
-    external_url = _external_qdrant_url(config)
+    external_url = external_qdrant_url(config)
     if external_url:
         click.echo(f"Qdrant is configured as external at {external_url}; not stopping it.")
         return
 
-    if _docker_runtime_effective(config):
-        from docmancer.runtime.qdrant_docker import stop_managed_qdrant_docker
-
-        stopped = stop_managed_qdrant_docker(config)
+    backend = select_backend(config)
+    stopped = bool(backend and backend.stop())
+    if isinstance(backend, DockerBackend):
         if stopped:
             click.echo("stopped Docmancer-managed Qdrant Docker container")
         else:
             click.echo("no running Docmancer-managed Qdrant Docker container was found")
         return
-
-    mgr = _manager()
-    stopped = mgr.stop()
-    if not stopped:
+    if stopped:
+        click.echo("stopped managed qdrant")
+    else:
         click.echo("no docmancer-managed qdrant was running")
-        return
-    click.echo("stopped managed qdrant")
 
 
 @qdrant_group.command("status")
@@ -180,25 +144,24 @@ def qdrant_down_cmd(config_path: str | None) -> None:
 @click.option("--json", "as_json", is_flag=True, help="Emit raw JSON status.")
 def qdrant_status_cmd(config_path: str | None, as_json: bool) -> None:
     """Report the effective Qdrant runtime status."""
+    from docmancer.runtime.backends import DockerBackend, external_qdrant_url, select_backend
+    from docmancer.runtime._util import url_healthy
+
     config = _load_runtime_config(config_path)
-    external_url = _external_qdrant_url(config)
+    external_url = external_qdrant_url(config)
 
     if external_url:
         st = {
             "mode": "external",
             "url": external_url,
-            "healthy": _url_healthy(external_url),
+            "healthy": url_healthy(external_url),
             "lifecycle_managed": False,
         }
-    elif _docker_runtime_effective(config):
-        from docmancer.runtime.qdrant_docker import docker_runtime_status
-
-        st = docker_runtime_status(config)
-        st = {"mode": "managed-docker", "lifecycle_managed": True, **st}
     else:
-        mgr = _manager()
-        legacy = mgr.status()
-        st = {"mode": "managed-binary", "lifecycle_managed": True, **legacy}
+        backend = select_backend(config)
+        mode = "managed-docker" if isinstance(backend, DockerBackend) else "managed-binary"
+        base = backend.status() if backend else {}
+        st = {"mode": mode, "lifecycle_managed": True, **base}
 
     if as_json:
         click.echo(json.dumps(st, indent=2, sort_keys=True))
@@ -249,32 +212,32 @@ def qdrant_upgrade_cmd(binary_path: str | None, force: bool) -> None:
 @click.option("--stderr", is_flag=True, help="Legacy binary mode: show stderr instead of stdout.")
 def qdrant_logs_cmd(config_path: str | None, lines: int, stderr: bool) -> None:
     """Show recent log output from the configured Qdrant runtime."""
-    config = _load_runtime_config(config_path)
-    if _docker_runtime_effective(config):
-        managed = _managed_options(config)
-        name = str(managed.get("name") or "qdrant-gpu")
-        proc = subprocess.run(
-            ["docker", "logs", f"--tail={int(lines)}", name],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        if proc.returncode != 0:
-            click.echo((proc.stderr or proc.stdout).strip(), err=True)
-            sys.exit(proc.returncode)
-        click.echo(proc.stdout.rstrip())
-        return
+    from docmancer.runtime.backends import (
+        BinaryBackend,
+        DockerBackend,
+        external_qdrant_url,
+        select_backend,
+    )
+    from docmancer.runtime.qdrant_docker import ManagedDockerError
 
-    external_url = _external_qdrant_url(config)
+    config = _load_runtime_config(config_path)
+    external_url = external_qdrant_url(config)
     if external_url:
         click.echo(f"Qdrant is configured as external at {external_url}; logs are not available through Docmancer.")
         return
 
-    mgr = _manager()
-    log_file = mgr.paths.logs_dir / ("qdrant.stderr.log" if stderr else "qdrant.stdout.log")
-    if not log_file.exists():
-        click.echo(f"no log file at {log_file}")
+    backend = select_backend(config)
+    if isinstance(backend, DockerBackend):
+        try:
+            click.echo(backend.logs(lines))
+        except ManagedDockerError as exc:
+            click.echo(str(exc), err=True)
+            sys.exit(1)
         return
-    data = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    for line in data[-lines:]:
-        click.echo(line)
+
+    if isinstance(backend, BinaryBackend):
+        out = backend.logs(lines, stderr=stderr)
+        if not out:
+            click.echo("no log output available")
+            return
+        click.echo(out)

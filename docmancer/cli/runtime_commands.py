@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 
 import click
 
@@ -21,17 +19,20 @@ def runtime_group() -> None:
 def runtime_status_cmd(config_path: str | None, as_json: bool) -> None:
     """Show runtime GPU, FastEmbed CUDA, and managed Qdrant Docker status."""
     config = _load_config(_effective_config(config_path))
-    from docmancer.runtime.qdrant_docker import docker_runtime_status, managed_docker_enabled
+    from docmancer.core.config import embeddings_options
+    from docmancer.runtime.qdrant_docker import docker_runtime_status, managed_docker_status
 
-    emb_options = dict(getattr(config.embeddings, "options", {}) or {})
+    emb = embeddings_options(config)
     runtime_gpu = bool(getattr(getattr(config.runtime, "gpu", None), "enabled", False))
+    md_active, md_reason = managed_docker_status(config)
     status = {
         "runtime_gpu_enabled": runtime_gpu,
-        "embeddings_cuda_effective": bool(emb_options.get("cuda", runtime_gpu)),
-        "embeddings_options": emb_options,
+        "embeddings_cuda_effective": bool(emb.cuda if emb.cuda is not None else runtime_gpu),
+        "embeddings_options": emb.model_dump(),
         "vector_store_provider": config.vector_store.provider,
         "vector_store_url": config.vector_store.url,
-        "managed_docker_effective": managed_docker_enabled(config),
+        "managed_docker_effective": md_active,
+        "managed_docker_reason": md_reason,
         "qdrant_docker": docker_runtime_status(config),
     }
     if as_json:
@@ -41,7 +42,7 @@ def runtime_status_cmd(config_path: str | None, as_json: bool) -> None:
     click.echo(f"FastEmbed CUDA effective:  {status['embeddings_cuda_effective']}")
     click.echo(f"vector_store.provider:     {status['vector_store_provider']}")
     click.echo(f"vector_store.url:          {status['vector_store_url']}")
-    click.echo(f"managed Docker effective:  {status['managed_docker_effective']}")
+    click.echo(f"managed Docker effective:  {status['managed_docker_effective']} ({md_reason})")
     q = status["qdrant_docker"]
     click.echo("\nQdrant Docker:")
     for key in ["container", "exists", "running", "owned", "healthy", "url", "image", "id"]:
@@ -54,16 +55,19 @@ def runtime_status_cmd(config_path: str | None, as_json: bool) -> None:
 def runtime_start_cmd(config_path: str | None) -> None:
     """Start configured managed runtimes."""
     config = _load_config(_effective_config(config_path))
-    from docmancer.runtime.qdrant_docker import ensure_managed_qdrant_docker
+    from docmancer.runtime.backends import resolve_vector_runtime
+    from docmancer.runtime.qdrant_docker import ManagedDockerError
 
-    runtime = ensure_managed_qdrant_docker(config)
-    if runtime is None:
-        click.echo("No managed Docker runtime is enabled by config.")
+    try:
+        runtime = resolve_vector_runtime(config, ensure=True)
+    except ManagedDockerError as exc:
+        click.secho(str(exc), fg="red", err=True)
+        raise SystemExit(1) from exc
+
+    if not runtime.lifecycle_managed:
+        click.echo(f"No managed runtime to start (mode={runtime.mode}, reason={runtime.reason}).")
         return
-    click.echo(
-        f"Qdrant Docker ready at {runtime.url} "
-        f"(container={runtime.container_name}, reason={runtime.reason})"
-    )
+    click.echo(f"Qdrant ready at {runtime.url} (mode={runtime.mode}, reason={runtime.reason})")
 
 
 @runtime_group.command("stop")
@@ -71,13 +75,13 @@ def runtime_start_cmd(config_path: str | None) -> None:
 def runtime_stop_cmd(config_path: str | None) -> None:
     """Stop Docmancer-managed runtimes without deleting containers or volumes."""
     config = _load_config(_effective_config(config_path))
-    from docmancer.runtime.qdrant_docker import stop_managed_qdrant_docker
+    from docmancer.runtime.backends import select_backend
 
-    stopped = stop_managed_qdrant_docker(config)
-    if stopped:
-        click.echo("Stopped Docmancer-managed Qdrant Docker container.")
+    backend = select_backend(config)
+    if backend and backend.stop():
+        click.echo("Stopped Docmancer-managed Qdrant runtime.")
     else:
-        click.echo("No running Docmancer-managed Qdrant Docker container was found.")
+        click.echo("No running Docmancer-managed Qdrant runtime was found.")
 
 
 @runtime_group.command("logs")
@@ -86,16 +90,15 @@ def runtime_stop_cmd(config_path: str | None) -> None:
 def runtime_logs_cmd(config_path: str | None, lines: int) -> None:
     """Show logs for the configured managed Docker Qdrant container."""
     config = _load_config(_effective_config(config_path))
-    options = getattr(config.vector_store, "options", {}) or {}
-    managed = options.get("managed_docker") or {} if isinstance(options, dict) else {}
-    name = str(managed.get("name") or "qdrant-gpu") if isinstance(managed, dict) else "qdrant-gpu"
-    proc = subprocess.run(
-        ["docker", "logs", f"--tail={int(lines)}", name],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    if proc.returncode != 0:
-        click.echo((proc.stderr or proc.stdout).strip(), err=True)
-        sys.exit(proc.returncode)
-    click.echo(proc.stdout.rstrip())
+    from docmancer.runtime.backends import DockerBackend, select_backend
+    from docmancer.runtime.qdrant_docker import ManagedDockerError
+
+    backend = select_backend(config)
+    if not isinstance(backend, DockerBackend):
+        click.echo("No managed Docker runtime is configured.")
+        return
+    try:
+        click.echo(backend.logs(lines))
+    except ManagedDockerError as exc:
+        click.echo(str(exc), err=True)
+        raise SystemExit(1) from exc
