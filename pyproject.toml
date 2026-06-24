@@ -30,9 +30,7 @@ dependencies = [
     "pypdf>=4.0.0",
     "python-docx>=1.1.0",
     "striprtf>=0.0.26",
-    "onnxruntime-gpu[cuda,cudnn]",
-    "fastembed-gpu",
-    "nvidia-cudnn-cu12"
+    "fastembed>=0.4.0",
 ]
 
 [project.optional-dependencies]
@@ -42,6 +40,14 @@ dev = ["pytest>=8.0.0", "pytest-asyncio>=0.23.0"]
 embeddings-voyage = ["voyageai>=0.2.0"]
 embeddings-openai = ["openai>=1.0.0"]
 embeddings-cohere = ["cohere>=5.0.0"]
+# Optional local GPU acceleration for FastEmbed (CUDA via ONNX Runtime).
+# Install with: pip install "docmancer[gpu]". Floors below are tightened to
+# exact resolved versions after the first successful install on a CUDA host.
+gpu = [
+    "fastembed-gpu>=0.4.0",
+    "onnxruntime-gpu[cuda,cudnn]>=1.18",
+    "nvidia-cudnn-cu12>=9",
+]
 
 [project.scripts]
 "docmancer" = "docmancer.cli.__main__:cli"
