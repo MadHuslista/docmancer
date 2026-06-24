@@ -13,13 +13,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-import socket
 import subprocess
-import time
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from docmancer.core.config import ManagedDockerConfig, managed_docker_config
+from docmancer.runtime._util import docmancer_home, port_in_use, wait_for_health
 
 logger = logging.getLogger(__name__)
 
@@ -41,21 +41,6 @@ class ManagedDockerError(RuntimeError):
     """Raised when config asked Docmancer to manage Docker but it cannot do so."""
 
 
-def _truthy(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return False
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _docmancer_home() -> Path:
-    override = os.environ.get("DOCMANCER_HOME")
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".docmancer"
-
-
 def _run(args: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
     try:
         proc = subprocess.run(
@@ -73,52 +58,32 @@ def _run(args: list[str], *, check: bool = False) -> subprocess.CompletedProcess
     return proc
 
 
-def _port_in_use(port: int, host: str = "127.0.0.1") -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.5)
-        try:
-            sock.connect((host, int(port)))
-            return True
-        except (ConnectionRefusedError, socket.timeout, OSError):
-            return False
+def _image_for(md: ManagedDockerConfig) -> str:
+    return md.image or ("qdrant/qdrant:gpu-nvidia-latest" if md.gpu else "qdrant/qdrant:latest")
 
 
-def _wait_for_health(url: str, timeout_s: float) -> bool:
-    deadline = time.monotonic() + float(timeout_s)
-    paths = ("/healthz", "/readyz", "/")
-    while time.monotonic() < deadline:
-        for path in paths:
-            try:
-                with urllib.request.urlopen(f"{url}{path}", timeout=2) as resp:
-                    if 200 <= int(resp.status) < 300:
-                        return True
-            except Exception:
-                pass
-        time.sleep(0.5)
-    return False
+def managed_docker_status(config: Any) -> tuple[bool, str]:
+    """Return ``(active, reason)`` for the managed Docker runtime.
 
-
-def _managed_docker_options(config: Any) -> dict[str, Any]:
-    vector_store = getattr(config, "vector_store", None)
-    options = getattr(vector_store, "options", {}) or {}
-    if not isinstance(options, dict):
-        return {}
-    managed = options.get("managed_docker") or {}
-    return dict(managed) if isinstance(managed, dict) else {}
+    Makes the G5 coupling explicit and inspectable: a GPU-backed managed
+    container is only active when the high-level ``runtime.gpu.enabled`` switch
+    is also on. The ``reason`` is surfaced by ``doctor`` / ``runtime status``.
+    """
+    md = managed_docker_config(config)
+    if not md.enabled:
+        return False, "managed_docker.enabled is false"
+    runtime_gpu = bool(getattr(getattr(config, "runtime", None), "gpu", None) and config.runtime.gpu.enabled)
+    if md.gpu and not runtime_gpu:
+        return (
+            False,
+            "managed_docker.gpu=true requires runtime.gpu.enabled=true "
+            "(enable runtime.gpu.enabled or set managed_docker.gpu=false for a CPU container)",
+        )
+    return True, "enabled"
 
 
 def managed_docker_enabled(config: Any) -> bool:
-    managed = _managed_docker_options(config)
-    if not _truthy(managed.get("enabled")):
-        return False
-    runtime = getattr(config, "runtime", None)
-    gpu_runtime = getattr(getattr(runtime, "gpu", None), "enabled", False)
-    # If this managed container is explicitly GPU-backed, the high-level GPU
-    # gate must also be enabled. CPU Docker runtimes can still be enabled by
-    # setting managed_docker.gpu=false.
-    if _truthy(managed.get("gpu", True)) and not _truthy(gpu_runtime):
-        return False
-    return True
+    return managed_docker_status(config)[0]
 
 
 def _inspect_container(name: str) -> dict[str, Any] | None:
@@ -163,9 +128,9 @@ def ensure_managed_qdrant_docker(config: Any) -> DockerQdrantRuntime | None:
     Returns ``None`` when managed Docker is not enabled. Raises
     ``ManagedDockerError`` when it is enabled but cannot be safely started.
     """
-    managed = _managed_docker_options(config)
     if not managed_docker_enabled(config):
         return None
+    md = managed_docker_config(config)
 
     vector_store = getattr(config, "vector_store", None)
     if getattr(vector_store, "url", None):
@@ -177,22 +142,18 @@ def ensure_managed_qdrant_docker(config: Any) -> DockerQdrantRuntime | None:
 
     _docker_available()
 
-    name = str(managed.get("name") or "qdrant-gpu")
-    gpu = _truthy(managed.get("gpu", True))
-    image = str(
-        managed.get("image")
-        or ("qdrant/qdrant:gpu-nvidia-latest" if gpu else "qdrant/qdrant:latest")
-    )
-    http_port = int(managed.get("http_port") or 6333)
-    grpc_port = int(managed.get("grpc_port") or 6334)
+    name = md.name
+    image = _image_for(md)
+    http_port = md.http_port
+    grpc_port = md.grpc_port
     url = f"http://localhost:{http_port}"
-    startup_timeout = float(managed.get("startup_timeout_sec") or 45.0)
+    startup_timeout = float(md.startup_timeout_sec)
 
     existing = _inspect_container(name)
     if existing is not None:
         if not _container_owned(existing):
-            if _truthy(managed.get("allow_existing_unmanaged", False)) and _container_running(existing):
-                if not _wait_for_health(url, timeout_s=3):
+            if md.allow_existing_unmanaged and _container_running(existing):
+                if not wait_for_health(url, timeout_s=3):
                     raise ManagedDockerError(
                         f"Unmanaged Docker container {name!r} exists and is running, but {url} is not healthy. "
                         f"Check `docker logs {name}`."
@@ -216,7 +177,7 @@ def ensure_managed_qdrant_docker(config: Any) -> DockerQdrantRuntime | None:
                 "or manage Qdrant externally by setting vector_store.url."
             )
         if _container_running(existing):
-            if not _wait_for_health(url, timeout_s=3):
+            if not wait_for_health(url, timeout_s=3):
                 raise ManagedDockerError(
                     f"Docmancer-managed container {name!r} is running but {url} is not healthy. "
                     f"Check `docker logs {name}`."
@@ -229,38 +190,40 @@ def ensure_managed_qdrant_docker(config: Any) -> DockerQdrantRuntime | None:
                 f"Failed to start existing Docmancer-managed container {name!r}: "
                 f"{(proc.stderr or proc.stdout).strip()}"
             )
-        if not _wait_for_health(url, timeout_s=startup_timeout):
+        if not wait_for_health(url, timeout_s=startup_timeout):
             raise ManagedDockerError(
                 f"Started Docmancer-managed container {name!r}, but {url} did not become healthy. "
                 f"Check `docker logs {name}`."
             )
         return DockerQdrantRuntime(url=url, container_name=name, image=image, started=True, reason="started-existing")
 
-    if _port_in_use(http_port):
+    if port_in_use(http_port):
         raise ManagedDockerError(
             f"Port {http_port} is already in use and container {name!r} does not exist. "
             "Docmancer will not silently choose another port. Stop the existing service, "
             "set vector_store.url to it, or change managed_docker.http_port."
         )
-    if _port_in_use(grpc_port):
+    if port_in_use(grpc_port):
         raise ManagedDockerError(
             f"Port {grpc_port} is already in use and container {name!r} does not exist. "
             "Stop the existing service or change managed_docker.grpc_port."
         )
 
-    storage = managed.get("storage_path")
-    storage_path = Path(str(storage)).expanduser() if storage else (_docmancer_home() / "qdrant-gpu" / "storage")
+    storage_path = (
+        Path(md.storage_path).expanduser() if md.storage_path else (docmancer_home() / "qdrant-gpu" / "storage")
+    )
     storage_path.mkdir(parents=True, exist_ok=True)
 
-    env_map = {
-        "QDRANT__TELEMETRY_DISABLED": "true",
-    }
-    if gpu:
+    env_map = {"QDRANT__TELEMETRY_DISABLED": "true"}
+    if md.gpu:
         env_map["QDRANT__GPU__INDEXING"] = "1"
-    user_env = managed.get("env") or {}
-    if isinstance(user_env, dict):
-        env_map.update({str(k): str(v) for k, v in user_env.items()})
+    env_map.update({str(k): str(v) for k, v in (md.env or {}).items()})
 
+    # G9 trust boundary: the argv below is assembled from config-derived values
+    # (image, runtime, gpus, name, env). It is passed as a list (no shell), so
+    # there is no shell-injection surface, and the source is a user-owned local
+    # config file (trusted). These values do flow unchecked into a privileged
+    # `--gpus`/`--runtime` invocation, which is acceptable under that trust model.
     cmd = [
         "docker",
         "run",
@@ -278,8 +241,8 @@ def ensure_managed_qdrant_docker(config: Any) -> DockerQdrantRuntime | None:
         "-v",
         f"{storage_path}:/qdrant/storage",
     ]
-    if gpu:
-        cmd.extend(["--runtime", str(managed.get("runtime") or "nvidia"), "--gpus", str(managed.get("gpus") or "all")])
+    if md.gpu:
+        cmd.extend(["--runtime", md.runtime, "--gpus", md.gpus])
     for key, value in env_map.items():
         cmd.extend(["-e", f"{key}={value}"])
     cmd.append(image)
@@ -291,7 +254,7 @@ def ensure_managed_qdrant_docker(config: Any) -> DockerQdrantRuntime | None:
             f"Command: {' '.join(cmd)}\n{(proc.stderr or proc.stdout).strip()}"
         )
 
-    if not _wait_for_health(url, timeout_s=startup_timeout):
+    if not wait_for_health(url, timeout_s=startup_timeout):
         container = _inspect_container(name)
         cid = f" ({_container_id(container)})" if container else ""
         raise ManagedDockerError(
@@ -303,16 +266,17 @@ def ensure_managed_qdrant_docker(config: Any) -> DockerQdrantRuntime | None:
 
 
 def docker_runtime_status(config: Any) -> dict[str, Any]:
-    managed = _managed_docker_options(config)
-    name = str(managed.get("name") or "qdrant-gpu")
-    http_port = int(managed.get("http_port") or 6333)
+    md = managed_docker_config(config)
+    name = md.name
+    http_port = md.http_port
     url = f"http://localhost:{http_port}"
-    enabled = managed_docker_enabled(config)
+    enabled, reason = managed_docker_status(config)
     try:
         container = _inspect_container(name)
     except ManagedDockerError as exc:
         return {
             "enabled": enabled,
+            "reason": reason,
             "container": name,
             "exists": False,
             "running": False,
@@ -324,6 +288,7 @@ def docker_runtime_status(config: Any) -> dict[str, Any]:
     if container is None:
         return {
             "enabled": enabled,
+            "reason": reason,
             "container": name,
             "exists": False,
             "running": False,
@@ -334,13 +299,14 @@ def docker_runtime_status(config: Any) -> dict[str, Any]:
     running = _container_running(container)
     return {
         "enabled": enabled,
+        "reason": reason,
         "container": name,
         "id": _container_id(container),
         "exists": True,
         "running": running,
         "owned": _container_owned(container),
         "url": url,
-        "healthy": bool(running and _wait_for_health(url, timeout_s=2)),
+        "healthy": bool(running and wait_for_health(url, timeout_s=2)),
         "image": ((container.get("Config") or {}).get("Image")),
     }
 
@@ -351,8 +317,8 @@ def stop_managed_qdrant_docker(config: Any) -> bool:
     The container and volume are intentionally preserved. Returns True only
     when a running owned container was stopped.
     """
-    managed = _managed_docker_options(config)
-    name = str(managed.get("name") or "qdrant-gpu")
+    md = managed_docker_config(config)
+    name = md.name
     container = _inspect_container(name)
     if container is None or not _container_owned(container) or not _container_running(container):
         return False
@@ -368,5 +334,6 @@ __all__ = [
     "docker_runtime_status",
     "ensure_managed_qdrant_docker",
     "managed_docker_enabled",
+    "managed_docker_status",
     "stop_managed_qdrant_docker",
 ]

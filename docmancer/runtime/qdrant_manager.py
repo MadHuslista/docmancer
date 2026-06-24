@@ -19,7 +19,6 @@ import logging
 import os
 import platform
 import shutil
-import socket
 import stat
 import subprocess
 import sys
@@ -31,6 +30,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from filelock import FileLock
+
+from docmancer.runtime._util import docmancer_home as _docmancer_base
+from docmancer.runtime._util import port_in_use as _port_in_use
+from docmancer.runtime._util import wait_for_health as _wait_for_health
 
 logger = logging.getLogger(__name__)
 
@@ -95,12 +98,7 @@ class _Paths:
 
 
 def _docmancer_home() -> Path:
-    override = os.environ.get("DOCMANCER_HOME")
-    if override:
-        base = Path(override).expanduser()
-    else:
-        base = Path.home() / ".docmancer"
-    return base / "qdrant"
+    return _docmancer_base() / "qdrant"
 
 
 def detect_platform() -> tuple[str, str] | None:
@@ -127,41 +125,12 @@ def _proc_alive(pid: int) -> bool:
     return True
 
 
-def _port_in_use(port: int, host: str = "127.0.0.1") -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.5)
-        try:
-            s.connect((host, port))
-            return True
-        except (ConnectionRefusedError, socket.timeout, OSError):
-            return False
-
-
 def _pick_port(start: int = DEFAULT_PORT, limit: int = PORT_SCAN_LIMIT) -> int:
     for offset in range(limit):
         candidate = start + offset
         if not _port_in_use(candidate):
             return candidate
     raise RuntimeError(f"No free port in range {start}..{start + limit - 1}")
-
-
-def _wait_for_health(url: str, timeout_s: int = HEALTH_TIMEOUT_S) -> bool:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(f"{url}/readyz", timeout=2) as resp:
-                if resp.status == 200:
-                    return True
-        except Exception:
-            pass
-        try:
-            with urllib.request.urlopen(f"{url}/", timeout=2) as resp:
-                if resp.status == 200:
-                    return True
-        except Exception:
-            pass
-        time.sleep(0.5)
-    return False
 
 
 def _read_json(path: Path) -> dict | None:
