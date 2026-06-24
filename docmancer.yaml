@@ -23,7 +23,7 @@ vector_store:
     on_disk: false
     hnsw_m: 8
     hnsw_ef_construct: 64
-    count_wait_sec: 300
+    count_wait_sec: 10
     managed_docker:
       enabled: true
       gpu: true

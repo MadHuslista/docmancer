@@ -45,8 +45,14 @@ class VectorStore(ABC):
         points: list[VectorPoint],
         *,
         bulk: bool = False,
+        wait: bool | None = None,
     ) -> None:
-        """Insert or replace points by id."""
+        """Insert or replace points by id.
+
+        ``wait`` lets callers force a synchronous, acknowledged write so a
+        subsequent ``count()`` is correct immediately. ``None`` keeps each
+        store's default (Qdrant: ``not bulk``).
+        """
 
     @abstractmethod
     def search(

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import time
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
@@ -71,26 +70,16 @@ def _payload_for_section(section: dict, *, docset_root: str | None = None) -> di
 
 
 def _vector_count_wait_seconds(config: "DocmancerConfig" | None = None) -> float:
-    """Return how long to wait for vector-store count visibility.
+    """How long to wait for vector-store count visibility (D1 fallback).
 
-    Priority: ``vector_store.options.count_wait_sec``, legacy
-    ``DOCMANCER_VECTOR_COUNT_WAIT_SEC``, then a conservative 300 seconds.
+    Delegates to the single typed parser in ``core.config.count_wait_seconds``
+    (``vector_store.options.count_wait_sec`` → legacy env → 10s default). The
+    Qdrant store now acks writes with ``wait=true`` (D2), so this poll is just a
+    short safety net for eventual-consistency stores.
     """
-    raw: object = None
-    if config is not None:
-        options = getattr(getattr(config, "vector_store", None), "options", {}) or {}
-        if isinstance(options, dict) and "count_wait_sec" in options:
-            raw = options.get("count_wait_sec")
-    if raw is None:
-        raw = os.environ.get("DOCMANCER_VECTOR_COUNT_WAIT_SEC", "300")
-    try:
-        return max(0.0, float(raw))
-    except (TypeError, ValueError):
-        logger.warning(
-            "Invalid vector count wait setting %r; using 300 seconds",
-            raw,
-        )
-        return 300.0
+    from docmancer.core.config import count_wait_seconds
+
+    return count_wait_seconds(config)
 
 
 def _count_vectors(vector_store: VectorStore, collection: str) -> int:
@@ -323,7 +312,10 @@ def sync_vector_store(
         count_before = 0
 
     bulk = len(points) >= 512
-    vector_store.upsert(collection, points, bulk=bulk)
+    # D2: force a synchronous, acknowledged write so the count() below reflects
+    # the upsert immediately, even on the bulk gRPC path. The poll loop remains
+    # only as a short safety net for eventual-consistency stores.
+    vector_store.upsert(collection, points, bulk=bulk, wait=True)
 
     # Verify upserts actually landed. Bulk gRPC upserts return without
     # waiting; if Qdrant rejected the batch (typically a dimension mismatch

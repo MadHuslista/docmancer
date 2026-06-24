@@ -300,9 +300,14 @@ class QdrantStore(VectorStore):
         points: list[VectorPoint],
         *,
         bulk: bool = False,
+        wait: bool | None = None,
     ) -> None:
         qm = self._qm
         client = self._bulk_client() if bulk else self._client
+        # D2: acknowledge writes at the source. Bulk gRPC upserts default to
+        # fire-and-forget (wait=False); callers that need count() to be correct
+        # immediately pass wait=True to make even a bulk batch synchronous.
+        effective_wait = (not bulk) if wait is None else bool(wait)
         structs = []
         for p in points:
             vector_payload: dict[str, Any] = {}
@@ -323,7 +328,7 @@ class QdrantStore(VectorStore):
         client.upsert(
             collection_name=collection,
             points=structs,
-            wait=not bulk,
+            wait=effective_wait,
         )
 
     def search(

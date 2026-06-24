@@ -126,7 +126,9 @@ class SqliteVecStore(VectorStore):
         points: list[VectorPoint],
         *,
         bulk: bool = False,
+        wait: bool | None = None,
     ) -> None:
+        # sqlite-vec writes are synchronous; `wait` is accepted for API parity.
         _validate_collection_name(collection)
         if not self._is_owned(collection):
             raise ValueError(f"collection {collection!r} is not docmancer-owned")
